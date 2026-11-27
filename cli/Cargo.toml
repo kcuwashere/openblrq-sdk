@@ -9,8 +9,10 @@ repository.workspace = true
 
 [dependencies]
 blake3.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+ureq = { version = "3.5.2", features = ["json"] }
 openblrq-manifest = { path = "../crates/openblrq-manifest" }

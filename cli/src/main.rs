@@ -4,6 +4,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod api;
+
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signer, SigningKey};
 use openblrq_manifest::Manifest;
@@ -53,15 +55,26 @@ enum Command {
         #[command(subcommand)]
         command: KeysCommand,
     },
-    /// Sign a built bundle with your creator key. Uploading for review isn't open yet; the
-    /// signed bundle stays where it is.
+    /// Sign a built bundle with your creator key, and with --upload send it for review.
     Publish {
         #[arg(default_value = ".")]
         bundle: PathBuf,
         /// Your creator key. Defaults to the one `obq keys new` made.
         #[arg(long)]
         key: Option<PathBuf>,
+        /// Upload the signed bundle and submit it for review. Needs `obq login` first. An
+        /// interrupted upload continues where it stopped when you run this again.
+        #[arg(long)]
+        upload: bool,
     },
+    /// Sign in to the platform by confirming a code in your browser.
+    Login {
+        /// The platform's address.
+        #[arg(long, env = "OPENBLRQ_API")]
+        api: Option<String>,
+    },
+    /// Sign out and forget the session on this computer.
+    Logout,
 }
 
 #[derive(Subcommand)]
@@ -96,7 +109,13 @@ fn main() -> ExitCode {
         Command::Keys {
             command: KeysCommand::Show { key },
         } => load_key(key).map(|k| println!("{}", public_key(&k))),
-        Command::Publish { bundle, key } => publish(&bundle, key),
+        Command::Publish {
+            bundle,
+            key,
+            upload,
+        } => publish(&bundle, key, upload),
+        Command::Login { api } => login(api),
+        Command::Logout => logout(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -252,11 +271,16 @@ fn build(
     Ok(())
 }
 
-fn default_key_path() -> Result<PathBuf> {
+/// `~/.config/openblrq`, where obq keeps your creator key and session.
+fn config_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .ok_or("can't find your home directory; pass --out or --key")?;
-    Ok(PathBuf::from(home).join(".config/openblrq/creator.key"))
+    Ok(PathBuf::from(home).join(".config/openblrq"))
+}
+
+fn default_key_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("creator.key"))
 }
 
 fn public_key(key: &SigningKey) -> String {
@@ -329,7 +353,7 @@ fn load_key(path: Option<PathBuf>) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn publish(dir: &Path, key: Option<PathBuf>) -> Result<()> {
+fn publish(dir: &Path, key: Option<PathBuf>, upload: bool) -> Result<()> {
     let text = read(&dir.join(MANIFEST_FILE))?;
     let manifest = Manifest::parse(&text).map_err(|e| e.to_string())?;
     manifest.check_built().map_err(|e| e.to_string())?;
@@ -341,6 +365,12 @@ fn publish(dir: &Path, key: Option<PathBuf>) -> Result<()> {
             ));
         }
     }
+    // Check the session before signing, so a failed upload doesn't leave you guessing.
+    let credentials = if upload {
+        Some(api::Credentials::load()?)
+    } else {
+        None
+    };
     let key = load_key(key)?;
     let digest = bundle::digest(&text).map_err(|e| e.to_string())?;
     let signature = key.sign(&bundle::signing_message(&digest));
@@ -358,11 +388,197 @@ fn publish(dir: &Path, key: Option<PathBuf>) -> Result<()> {
         ),
     )
     .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = format!("{} {}", manifest.experience.id, manifest.experience.version);
+    let Some(credentials) = credentials else {
+        println!("Signed {name} ({digest}).\nTo send it for review, run obq publish --upload.");
+        return Ok(());
+    };
+    let client = api::Client::new(api::base(&credentials.api)?, Some(credentials.token));
+    let started: api::Upload = client
+        .json(
+            "POST",
+            "/bundles",
+            Some(&serde_json::json!({"manifest": text, "signature": sig})),
+            false,
+        )
+        .map_err(|e| upload_error(e, &sig))?;
+    if started.status != "uploading" {
+        println!(
+            "{name} was already uploaded ({}).",
+            status_text(&started.status)
+        );
+        return Ok(());
+    }
+    let total: u64 = started.missing.iter().map(|m| m.size).sum();
+    let count = manifest.files.len();
     println!(
-        "Signed {} {} ({digest}).\nUploading for review isn't open yet. The signed bundle is in {}.",
-        manifest.experience.id,
-        manifest.experience.version,
-        dir.display()
+        "Uploading {name}: {} of {count} {} to send ({}).",
+        started.missing.len(),
+        if count == 1 { "file" } else { "files" },
+        human_size(total)
     );
+    for blob in &started.missing {
+        let path = dir.join(&blob.path);
+        let bytes = fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+        if bytes.len() as u64 != blob.size
+            || format!("blake3:{}", blake3::hash(&bytes).to_hex()) != blob.hash
+        {
+            return Err(format!(
+                "{} changed since obq build. Build the bundle again.",
+                blob.path
+            ));
+        }
+        println!("  {} ({})", blob.path, human_size(blob.size));
+        put_with_retries(&client, &started.bundle_id, &blob.hash, bytes)?;
+    }
+    let submitted: api::Upload = client.json(
+        "POST",
+        &format!("/bundles/{}/submit", started.bundle_id),
+        None,
+        false,
+    )?;
+    println!(
+        "{name} is {}. Its status is in your creator dashboard.",
+        status_text(&submitted.status)
+    );
+    Ok(())
+}
+
+/// A file upload, tried again after a dropped connection. API refusals aren't retried.
+fn put_with_retries(client: &api::Client, bundle: &str, hash: &str, bytes: Vec<u8>) -> Result<()> {
+    let mut wait = std::time::Duration::from_secs(2);
+    for attempt in 1..=4 {
+        match client.put_blob(bundle, hash, bytes.clone()) {
+            Ok(()) => return Ok(()),
+            Err(api::ApiErrorOr::Other(e)) if attempt < 4 => {
+                eprintln!("  {e}; trying again in {}s", wait.as_secs());
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!()
+}
+
+/// What to do about an upload the API refused at the start.
+fn upload_error(e: api::ApiErrorOr, sig: &serde_json::Value) -> String {
+    let hint = match e.code() {
+        Some("unknown_creator_key") => format!(
+            "\nRegister this key in your creator dashboard, or sign with one you registered:\n{}",
+            sig["key"].as_str().unwrap_or_default()
+        ),
+        Some("version_not_higher") => {
+            "\nRaise experience.version in openblrq.toml, then run obq build again.".to_owned()
+        }
+        _ => String::new(),
+    };
+    format!("{e}{hint}")
+}
+
+fn status_text(status: &str) -> &str {
+    match status {
+        "uploading" => "still uploading",
+        "queued" => "waiting for review",
+        "in_review" => "in review",
+        "blocked" => "stopped by automated checks",
+        "approved" => "approved",
+        "rejected" => "rejected",
+        "released" => "released",
+        other => other,
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1024 * 1024 => format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
+        b if b >= 1024 => format!("{:.0} KiB", b as f64 / 1024.0),
+        b => format!("{b} bytes"),
+    }
+}
+
+fn login(api: Option<String>) -> Result<()> {
+    let api = api.ok_or("Give the platform's address with --api, or set OPENBLRQ_API.")?;
+    let base = api::base(&api)?;
+    let client = api::Client::new(base.clone(), None);
+    let codes: api::Codes = client.json(
+        "POST",
+        "/device-codes",
+        Some(&serde_json::json!({"client_kind": "cli"})),
+        true,
+    )?;
+    let link = format!("{}?code={}", codes.verification_url, codes.user_code);
+    println!(
+        "To sign in, open this page and confirm the code {}:\n\n  {link}\n",
+        codes.user_code
+    );
+    open_browser(&link);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(codes.expires_in);
+    let interval = std::time::Duration::from_secs(codes.interval.max(1));
+    let token = loop {
+        if std::time::Instant::now() > deadline {
+            return Err("The code expired. Run obq login again.".into());
+        }
+        std::thread::sleep(interval);
+        match client.json::<api::SignedIn>(
+            "POST",
+            "/device-codes/token",
+            Some(&serde_json::json!({"device_code": codes.device_code})),
+            true,
+        ) {
+            Ok(s) => break s.token,
+            Err(e) if e.code() == Some("authorization_pending") => continue,
+            Err(e) if e.code() == Some("rate_limited") => {
+                std::thread::sleep(interval);
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let me: api::Me =
+        api::Client::new(base.clone(), Some(token.clone())).json("GET", "/account", None, false)?;
+    api::Credentials { api: base, token }.save()?;
+    println!(
+        "Signed in as {}. The session is kept in {}.",
+        me.display_name,
+        api::credentials_path()?.display()
+    );
+    Ok(())
+}
+
+/// Opens `url` in the default browser, if there is one. The link is printed either way.
+fn open_browser(url: &str) {
+    let opener: &[&str] = if cfg!(target_os = "macos") {
+        &["open"]
+    } else if cfg!(windows) {
+        &["cmd", "/C", "start", ""]
+    } else {
+        &["xdg-open"]
+    };
+    let _ = std::process::Command::new(opener[0])
+        .args(&opener[1..])
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn logout() -> Result<()> {
+    let Ok(credentials) = api::Credentials::load() else {
+        println!("You weren't signed in.");
+        return Ok(());
+    };
+    let client = api::Client::new(api::base(&credentials.api)?, Some(credentials.token));
+    let ended = client.json::<serde_json::Value>("DELETE", "/session", None, true);
+    fs::remove_file(api::credentials_path()?).map_err(|e| e.to_string())?;
+    match ended {
+        Ok(_) => println!("Signed out."),
+        Err(e) if e.code() == Some("unauthenticated") => println!("Signed out."),
+        Err(e) => println!(
+            "Removed the session from this computer, but couldn't end it on the platform ({e}). \
+             You can end it from your account."
+        ),
+    }
     Ok(())
 }
