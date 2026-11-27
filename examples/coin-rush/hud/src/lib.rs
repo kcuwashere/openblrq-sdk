@@ -1,12 +1,14 @@
 //! The Coin Rush client component: a small panel with the latest news from the server and
 //! the scores, which the player can hide.
 //!
-//! The server sends plain text. Lines starting with `Scores:` replace the score line; anything
-//! else (the welcome, round start and round end) replaces the news line.
+//! The server sends plain text. Lines starting with `Scores:` replace the score line, and
+//! `You picked up a coin.` plays a short sound. Anything else (the welcome, round start and
+//! round end) replaces the news line.
 
 use std::cell::RefCell;
 
 use openblrq::client::exports::openblrq::engine::client_events::Guest;
+use openblrq::client::openblrq::engine::audio;
 use openblrq::client::openblrq::engine::input::ActionEvent;
 use openblrq::client::openblrq::engine::types::Color;
 use openblrq::client::openblrq::engine::ui::{self, Align, Direction, Kind, Node, Style};
@@ -16,6 +18,9 @@ const TITLE: u32 = 2;
 const NEWS: u32 = 3;
 const SCORES: u32 = 4;
 const TOGGLE: u32 = 5;
+
+const PICKUP: &str = "You picked up a coin.";
+const PICKUP_SOUND: &str = "assets/sounds/coin.ogg";
 
 struct Hud {
     news: String,
@@ -131,6 +136,10 @@ impl Guest for CoinRushHud {
 
     fn server_message(payload: Vec<u8>) {
         let text = String::from_utf8_lossy(&payload).into_owned();
+        if text == PICKUP {
+            let _ = audio::play(PICKUP_SOUND, 0.8, None);
+            return;
+        }
         HUD.with_borrow_mut(|hud| {
             if text.starts_with("Scores:") {
                 hud.scores = text;

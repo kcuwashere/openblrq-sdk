@@ -5,6 +5,9 @@
 //! with their character. Coins are entities with a `coin` component. Clients receive both, so a
 //! client component can draw the scoreboard. Scores also go out as plain text messages once a
 //! second, which is enough to follow the game without a client component.
+//!
+//! Coins are drawn with `assets/models/coin.glb`. A player who picks one up gets the message
+//! `You picked up a coin.`, which the HUD component (`hud/`) answers with a sound.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -17,6 +20,8 @@ use openblrq::server::openblrq::engine::types::{
 use openblrq::server::openblrq::engine::{entities, log, messaging, time, timers};
 
 const COINS: usize = 8;
+const COIN_MODEL: &str = "assets/models/coin.glb";
+
 /// How close a character has to get to pick up a coin, in metres.
 const PICKUP_RADIUS: f32 = 1.2;
 /// Coins appear within this distance of the spawn point.
@@ -91,6 +96,7 @@ impl Game {
                 value: Value::Integer(1),
             }],
         );
+        let _ = entities::set_model(coin, Some(COIN_MODEL));
         self.coins.push(coin);
     }
 
@@ -125,7 +131,7 @@ impl Game {
 
     fn collect(&mut self) {
         let mut picked = 0;
-        for runner in self.runners.values_mut() {
+        for (&player, runner) in self.runners.iter_mut() {
             let Ok(at) = entities::get_transform(runner.entity) else {
                 continue;
             };
@@ -142,6 +148,7 @@ impl Game {
                     self.coins.swap_remove(i);
                     runner.score += 1;
                     set_runner(runner);
+                    let _ = messaging::send(player, b"You picked up a coin.");
                     picked += 1;
                 } else {
                     i += 1;

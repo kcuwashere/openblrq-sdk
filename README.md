@@ -45,13 +45,15 @@ Coin Rush builds the same way from `examples/coin-rush`. It shows the parts most
 with declared components, giving each player a character, timers, and messages to every player.
 
 Its client component is a separate crate in `examples/coin-rush/hud`, built the same way. It shows the
-server's messages and the scores in a small UI panel, with a button that hides the scores. To put both
-into one bundle:
+server's messages and the scores in a small UI panel, with a button that hides the scores, and plays a
+sound when you pick up a coin. The coin model and the sound are in `examples/coin-rush/assets`. To put
+everything into one bundle:
 
 ```sh
 cargo run -p obq --manifest-path ../../Cargo.toml -- build . \
     --server target/wasm32-wasip2/release/coin_rush.wasm \
     --client hud=hud/target/wasm32-wasip2/release/coin_rush_hud.wasm \
+    --assets assets \
     --out bundle
 ```
 
