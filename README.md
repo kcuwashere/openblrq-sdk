@@ -21,6 +21,7 @@ but you can't publish them. Creator documentation and policies are in
 | `cli/` | `obq`, the command-line tool |
 | `examples/hello-server` | A minimal server component |
 | `examples/coin-rush` | A small game: collect coins, most coins after 90 seconds wins |
+| `examples/coin-rush/hud` | Coin Rush's client component: a panel with the news and the scores |
 
 ## Building the examples
 
@@ -42,6 +43,17 @@ wasm-tools component wit target/wasm32-wasip2/release/hello_server.wasm
 
 Coin Rush builds the same way from `examples/coin-rush`. It shows the parts most games need: entities
 with declared components, giving each player a character, timers, and messages to every player.
+
+Its client component is a separate crate in `examples/coin-rush/hud`, built the same way. It shows the
+server's messages and the scores in a small UI panel, with a button that hides the scores. To put both
+into one bundle:
+
+```sh
+cargo run -p obq --manifest-path ../../Cargo.toml -- build . \
+    --server target/wasm32-wasip2/release/coin_rush.wasm \
+    --client hud=hud/target/wasm32-wasip2/release/coin_rush_hud.wasm \
+    --out bundle
+```
 
 ## What your code can do
 
